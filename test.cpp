@@ -37,7 +37,7 @@ void test_arithmetic() {
 void test_float_conversion() {
   mm::rational<int> a(7.0f / 11.0f);
 
-  float f = a;
+  float f = static_cast<float>(a);
   assert(std::abs(f - 0.63636362552642822265625f) == 0);
 }
 

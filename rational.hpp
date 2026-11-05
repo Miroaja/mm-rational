@@ -1,216 +1,278 @@
 #pragma once
 #include <algorithm>
 #include <bit>
+#include <cassert>
+#include <compare>
 #include <concepts>
 #include <cstdint>
-#include <cstring>
 #include <format>
 #include <limits>
-#include <sys/types.h>
+#include <ostream>
 #include <type_traits>
-#include <utility>
 
 namespace mm {
 
-template <std::integral T> class rational;
-template <std::integral T> inline T gcd(const rational<T> &f);
+// The integer types a rational can be built on: the built-in integers, and
+// any type with the same arithmetic, such as an unbounded integer.
+template <class T>
+concept integer_like = std::regular<T> && std::totally_ordered<T> &&
+                       std::constructible_from<T, int> && requires(T a, T b) {
+                         { a + b } -> std::convertible_to<T>;
+                         { a - b } -> std::convertible_to<T>;
+                         { a * b } -> std::convertible_to<T>;
+                         { a / b } -> std::convertible_to<T>;
+                         { a % b } -> std::convertible_to<T>;
+                         { -a } -> std::convertible_to<T>;
+                       };
 
-template <std::integral T> class rational {
+template <integer_like T> class rational;
+
+namespace _private {
+template <integer_like T> constexpr T absolute(const T &value) {
+  return value < T(0) ? -value : value;
+}
+
+// gcd(a, b) >= 0, with gcd(0, b) = |b|.
+template <integer_like T> constexpr T gcd(T a, T b) {
+  if constexpr (std::integral<T>) {
+    using U = std::make_unsigned_t<T>;
+    U u = static_cast<U>(absolute(a));
+    U v = static_cast<U>(absolute(b));
+    if (u == 0 || v == 0) {
+      return static_cast<T>(u | v);
+    }
+    const int shift = std::countr_zero(static_cast<U>(u | v));
+    u >>= std::countr_zero(u);
+    while (v != 0) {
+      v >>= std::countr_zero(v);
+      if (u > v) {
+        std::swap(u, v);
+      }
+      v -= u;
+    }
+    return static_cast<T>(u << shift);
+  } else {
+    a = absolute(a);
+    b = absolute(b);
+    while (b != T(0)) {
+      T rest = a % b;
+      a = std::move(b);
+      b = std::move(rest);
+    }
+    return a;
+  }
+}
+
+// A type wide enough to hold the product of two values of T, for exact
+// comparison. T itself, when T is unbounded.
+template <class T> struct product_type {
+  using type = T;
+};
+template <std::integral T>
+  requires(sizeof(T) <= 4)
+struct product_type<T> {
+  using type = std::int64_t;
+};
+template <std::integral T>
+  requires(sizeof(T) == 8)
+struct product_type<T> {
+  __extension__ using type = __int128;
+};
+
+// The value of type F nearest to a / b (a, b > 0), ties to even: exact long
+// division, one bit at a time, with no step that can overflow.
+template <std::floating_point F, std::unsigned_integral U>
+constexpr F nearest_quotient(U a, U b) {
+  constexpr int precision = std::numeric_limits<F>::digits;
+  constexpr int lowest_exponent = std::numeric_limits<F>::min_exponent - 1;
+  // e = floor(log2(a / b)): b * 2^e <= a < b * 2^(e + 1)
+  int e = static_cast<int>(std::bit_width(a)) - static_cast<int>(std::bit_width(b));
+  if (e >= 0 ? (b << e) > a : b > (a << -e)) {
+    --e;
+  }
+  if (e > std::numeric_limits<F>::max_exponent) {
+    return std::numeric_limits<F>::infinity();
+  }
+  // The last bit kept: precision bits from e, or the subnormal limit.
+  const int last = std::max(e - (precision - 1), lowest_exponent - (precision - 1));
+  U rest = a;
+  std::uint64_t significand = 0;
+  bool round_bit = false;
+  for (int position = std::max(e, -1); position >= last - 1; --position) {
+    bool bit = false;
+    if (position >= 0) {
+      const U step = b << position; // at most a: cannot overflow
+      bit = rest >= step;
+      rest = bit ? rest - step : rest;
+    } else {
+      rest <<= 1; // rest < b, and b is below half the range of U
+      bit = rest >= b;
+      rest = bit ? rest - b : rest;
+    }
+    if (position >= last) {
+      significand = (significand << 1) | (bit ? 1u : 0u);
+    } else {
+      round_bit = bit;
+    }
+  }
+  if (round_bit && (rest != 0 || (significand & 1u) != 0)) {
+    ++significand;
+  }
+  F scale = 1; // 2^last, exact: last is never below the smallest subnormal
+  for (int position = 0; position < last; ++position) {
+    scale *= 2;
+  }
+  for (int position = 0; position > last; --position) {
+    scale /= 2;
+  }
+  return static_cast<F>(significand) * scale; // exact, or overflow to infinity
+}
+} // namespace _private
+
+template <integer_like T> class rational {
 public:
   struct no_reduce_t {};
-  inline constexpr static no_reduce_t no_reduce;
+  static constexpr no_reduce_t no_reduce{};
 
-  T numerator;
-  T denominator;
+  // Always reduced: numerator / denominator with denominator > 0 and no
+  // common factor. Zero is 0 / 1. Public, so a rational can be a template
+  // argument.
+  T numerator = T(0);
+  T denominator = T(1);
 
-  inline rational(T num, T den) noexcept : numerator(num), denominator(den) {
+  constexpr rational() = default;
+  constexpr rational(T value) : numerator(std::move(value)) {}
+  constexpr rational(T num, T den) : numerator(std::move(num)), denominator(std::move(den)) {
+    assert(denominator != T(0));
     reduce();
   }
-  inline rational(T num, T den, no_reduce_t) noexcept
-      : numerator(num), denominator(den) {}
-  inline rational(T x = (T)0) noexcept : numerator(x), denominator((T)1) {}
-  template <std::floating_point F> inline rational(const F &val) {
-    if (val == F(0)) {
-      numerator = 0;
-      denominator = 1;
+  // The caller guarantees that num / den is already reduced, with den > 0.
+  constexpr rational(T num, T den, no_reduce_t)
+      : numerator(std::move(num)), denominator(std::move(den)) {}
+
+  // The exact value of a finite float. The value must fit T.
+  template <std::floating_point F>
+    requires std::integral<T>
+  constexpr rational(F value) {
+    using bits_t = std::conditional_t<sizeof(F) == 4, std::uint32_t, std::uint64_t>;
+    constexpr int stored_bits = std::numeric_limits<F>::digits - 1;
+    constexpr int exponent_bits = static_cast<int>(sizeof(F)) * 8 - 1 - stored_bits;
+    constexpr int bias = std::numeric_limits<F>::max_exponent - 1;
+    const bits_t bits = std::bit_cast<bits_t>(value);
+    const bool negative = (bits >> (sizeof(F) * 8 - 1)) != 0;
+    const int stored_exponent =
+        static_cast<int>((bits >> stored_bits) & ((bits_t(1) << exponent_bits) - 1));
+    assert(stored_exponent != (1 << exponent_bits) - 1); // not infinite or NaN
+    bits_t significand = bits & ((bits_t(1) << stored_bits) - 1);
+    int exponent = 1 - bias - stored_bits; // subnormal
+    if (stored_exponent != 0) {
+      significand |= bits_t(1) << stored_bits;
+      exponent = stored_exponent - bias - stored_bits;
+    }
+    if (significand == 0) {
       return;
     }
-
-    constexpr auto digits = std::numeric_limits<F>::digits;
-
-    using U = uint64_t;
-    using S = int64_t;
-
-    U bits;
-    std::memcpy(&bits, &val, sizeof(bits));
-
-    constexpr auto mantissa_bits = digits - 1;
-    constexpr auto total_bits = sizeof(F) * 8;
-    constexpr auto exponent_bits = total_bits - digits;
-    constexpr auto exponent_bias = std::numeric_limits<F>::max_exponent - 1;
-
-    U sign = bits >> (sizeof(U) * 8 - U(1));
-    S exponent = (bits >> mantissa_bits) & ((U(1) << exponent_bits) - U(1));
-    U mantissa = bits & ((U(1) << mantissa_bits) - U(1));
-
-    exponent -= exponent_bias;
-
-    if (exponent == 0 && mantissa == 0) {
-      numerator = 0;
-      denominator = 1;
-      return;
+    const int zeros = std::countr_zero(significand); // keep the fraction reduced
+    significand >>= zeros;
+    exponent += zeros;
+    numerator = static_cast<T>(significand);
+    for (; exponent > 0; --exponent) {
+      numerator *= T(2);
     }
-
-    U full_mantissa = mantissa | (U(1) << mantissa_bits);
-    numerator = full_mantissa;
-    denominator = U(1) << mantissa_bits;
-
-    if (sign) {
-      numerator = -numerator;
+    for (; exponent < 0; ++exponent) {
+      denominator *= T(2);
     }
-
-    denominator = U(1) << (mantissa_bits);
-
-    if (exponent < 0) {
-      denominator *= U(1) << (-exponent);
-    } else if (exponent > 0) {
-      numerator *= U(1) << exponent;
-    }
+    numerator = negative ? -numerator : numerator;
   }
 
-  inline rational &reduce() {
-    T d = gcd(*this);
-    numerator /= d;
-    denominator /= d;
-
-    if (denominator < 0) {
+  constexpr rational &reduce() {
+    const T common = _private::gcd(numerator, denominator);
+    numerator /= common;
+    denominator /= common;
+    if (denominator < T(0)) {
       numerator = -numerator;
       denominator = -denominator;
     }
     return *this;
   }
+  constexpr bool is_reduced() const {
+    return denominator > T(0) && _private::gcd(numerator, denominator) == T(1);
+  }
 
-  inline bool is_reduced() const { return gcd(numerator, denominator) == 1; }
-
-  inline rational operator+(const rational &other) const {
+  constexpr rational operator+(const rational &other) const {
     if (denominator == other.denominator) {
-      return rational{numerator + other.numerator, denominator, no_reduce};
-    } else {
-      return rational{(numerator * other.denominator) +
-                          (other.numerator * denominator),
-                      denominator * other.denominator, no_reduce};
+      return {numerator + other.numerator, denominator};
     }
+    return {numerator * other.denominator + other.numerator * denominator,
+            denominator * other.denominator};
+  }
+  constexpr rational operator-(const rational &other) const { return *this + (-other); }
+  constexpr rational operator*(const rational &other) const {
+    return {numerator * other.numerator, denominator * other.denominator};
+  }
+  constexpr rational operator/(const rational &other) const {
+    assert(other.numerator != T(0));
+    return {numerator * other.denominator, denominator * other.numerator};
+  }
+  constexpr rational &operator+=(const rational &other) { return *this = *this + other; }
+  constexpr rational &operator-=(const rational &other) { return *this = *this - other; }
+  constexpr rational &operator*=(const rational &other) { return *this = *this * other; }
+  constexpr rational &operator/=(const rational &other) { return *this = *this / other; }
+  constexpr rational operator-() const { return {-numerator, denominator, no_reduce}; }
+  constexpr rational operator+() const { return *this; }
+  constexpr rational &operator++() { return *this += rational(T(1)); }
+  constexpr rational operator++(int) {
+    rational old = *this;
+    ++*this;
+    return old;
+  }
+  constexpr rational &operator--() { return *this -= rational(T(1)); }
+  constexpr rational operator--(int) {
+    rational old = *this;
+    --*this;
+    return old;
   }
 
-  inline rational operator-(const rational &other) const {
-    if (denominator == other.denominator) {
-      return rational{numerator - other.numerator, denominator, no_reduce};
-    } else {
-      return rational{(numerator * other.denominator) -
-                          (other.numerator * denominator),
-                      denominator * other.denominator, no_reduce};
+  // Exact: the products are formed in a type wide enough to hold them.
+  constexpr std::strong_ordering operator<=>(const rational &other) const {
+    using P = typename _private::product_type<T>::type;
+    return P(numerator) * P(other.denominator) <=> P(other.numerator) * P(denominator);
+  }
+  constexpr bool operator==(const rational &other) const {
+    return numerator == other.numerator && denominator == other.denominator;
+  }
+
+  // Truncation toward zero, like integer division.
+  constexpr explicit operator T() const { return numerator / denominator; }
+
+  // The nearest value of F, ties to even: correctly rounded, unlike dividing
+  // two converted values, which can round twice.
+  template <std::floating_point F>
+    requires std::integral<T>
+  constexpr explicit operator F() const {
+    using U = std::make_unsigned_t<T>;
+    if (numerator == T(0)) {
+      return F(0);
     }
+    const U magnitude = numerator < T(0) ? U(0) - static_cast<U>(numerator) : static_cast<U>(numerator);
+    const F value = _private::nearest_quotient<F>(magnitude, static_cast<U>(denominator));
+    return numerator < T(0) ? -value : value;
   }
-
-  inline rational operator*(const rational &other) const {
-    return rational{numerator * other.numerator,
-                    denominator * other.denominator, no_reduce};
-  }
-
-  inline rational operator/(const rational &other) const {
-    return rational{numerator * other.denominator,
-                    other.numerator * denominator, no_reduce};
-  }
-  inline rational &operator+=(const rational &other) {
-    return *this = this->operator+(other);
-  }
-  inline rational &operator-=(const rational &other) {
-    return *this = this->operator-(other);
-  }
-  inline rational &operator*=(const rational &other) {
-    return *this = this->operator*(other);
-  }
-  inline rational &operator/=(const rational &other) {
-    return *this = this->operator/(other);
-  }
-
-  inline rational operator-() const { return {-numerator, denominator}; }
-  inline rational operator+() const { return *this; }
-
-  inline rational &operator++() { return *this = {++numerator, denominator}; }
-  inline rational operator++(int) { return {numerator++, denominator}; }
-  inline rational &operator--() { return *this = {--numerator, denominator}; }
-  inline rational operator--(int) { return {numerator--, denominator}; }
-
-  inline auto operator<=>(const rational &other) const {
-    return numerator * other.denominator <=> denominator * other.numerator;
-  }
-  inline bool operator==(const rational &other) const {
-    return numerator * other.denominator == other.numerator * denominator;
-  }
-
-  inline operator float() const {
-    return static_cast<float>(numerator) / static_cast<float>(denominator);
-  }
-
-  inline operator double() const {
-    return static_cast<double>(numerator) / static_cast<double>(denominator);
-  }
-
-  inline operator auto() const { return numerator / denominator; }
 };
 
-template <std::integral T> inline T gcd(const rational<T> &f) {
-  using unsigned_t = std::make_unsigned_t<T>;
-  unsigned_t u = f.numerator;
-  unsigned_t v = f.denominator;
-  if (u == 0) {
-    return 1;
-  }
-  if constexpr (std::is_signed_v<T>) {
-    if (f.numerator < 0) {
-      u = -f.numerator;
-    }
-    if (f.denominator < 0) {
-      v = -f.denominator;
-    }
-  }
-
-  auto i = std::countr_zero(u);
-  u >>= i;
-  auto j = std::countr_zero(v);
-  v >>= j;
-
-  auto k = std::min(i, j);
-  while (true) {
-    if (u > v) {
-      std::swap(u, v);
-    }
-
-    v -= u;
-
-    if (v == 0) {
-      return u << k;
-    }
-
-    v >>= std::countr_zero(v);
-  }
+template <integer_like T> constexpr T gcd(const rational<T> &f) {
+  return _private::gcd(f.numerator, f.denominator);
 }
 
-template <std::integral T>
-std::ostream &operator<<(std::ostream &os, const rational<T> &f) {
+template <integer_like T> std::ostream &operator<<(std::ostream &os, const rational<T> &f) {
   return os << f.numerator << '/' << f.denominator;
 }
 
 } // namespace mm
 
-namespace std {
-template <std::integral T> struct formatter<mm::rational<T>> {
-  constexpr auto parse(format_parse_context &ctx) { return ctx.begin(); }
-
-  template <typename FormatContext>
-  auto format(const mm::rational<T> &f, FormatContext &ctx) const {
-    return format_to(ctx.out(), "{}/{}", f.numerator, f.denominator);
+template <mm::integer_like T> struct std::formatter<mm::rational<T>> {
+  constexpr auto parse(std::format_parse_context &ctx) { return ctx.begin(); }
+  template <class FormatContext> auto format(const mm::rational<T> &f, FormatContext &ctx) const {
+    return std::format_to(ctx.out(), "{}/{}", f.numerator, f.denominator);
   }
 };
-} // namespace std
