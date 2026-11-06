@@ -186,9 +186,12 @@ public:
   }
 
   constexpr rational &reduce() {
-    const T common = _private::gcd(numerator, denominator);
-    numerator /= common;
-    denominator /= common;
+    using _private::gcd; // or a faster gcd for T, found by argument-dependent lookup
+    const T common = gcd(numerator, denominator);
+    if (common != T(1)) { // the usual case: nothing to divide
+      numerator /= common;
+      denominator /= common;
+    }
     if (denominator < T(0)) {
       numerator = -numerator;
       denominator = -denominator;
